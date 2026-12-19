@@ -23,6 +23,7 @@ local DEFAULT_DB = {
         inactive = { 1.00, 0.25, 0.20 },
         post_ready = { 0.25, 0.90, 0.35 },
         post_not_ready = { 1.00, 0.50, 0.10 },
+        scan_partial = { 1.00, 0.25, 0.20 },
     },
     collapsedSections = {
         frame_inventory = false,
@@ -53,6 +54,10 @@ local PROGRESS_SEARCH_INTERVAL_SECONDS = 1
 local PROGRESS_SEARCH_MAX_NODES = 3000
 local PROGRESS_SEARCH_MAX_CHILDREN = 40
 local PROGRESS_SEARCH_MAX_ANCESTORS = 12
+local SCAN_DONE_PERCENT = 90
+local SCAN_EVAL_DELAY_SECONDS = 0.6
+local SCAN_EVAL_RETRY_SECONDS = 0.5
+local SCAN_EVAL_MAX_TRIES = 8
 local PROGRESS_PATTERN = "(%d+)%s*/%s*(%d+)"
 
 -- Old defaults that are moved to new values once, when upgrading saved settings.
@@ -135,6 +140,14 @@ function AceDetective:OnInitialize()
         tsmProgressTotal = nil,
         tsmProgressPercent = nil,
         scanItemEstimate = nil,
+        scanExpected = nil,
+        scanActual = nil,
+        scanComplete = nil,
+        scanMissing = nil,
+        scanLastPercent = 0,
+        wasScanning = false,
+        scanEvalAt = nil,
+        scanEvalTries = 0,
     }
 
     self:RegisterChatCommand("acedetective", "HandleSlashCommand")
@@ -576,6 +589,126 @@ function AceDetective:EstimateScanItemCount()
     return count > 0 and count or nil
 end
 
+-- Every item TSM finishes scanning adds one entry to its Auctioning log, and each entry is
+-- counted in the "Posting: N Items" or "Skipping: M Items" boxes above the log. Their sum is
+-- the number of items TSM actually processed. Read it from those two text boxes.
+local function LeadingNumber(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+
+    local digits = text:match("^%s*(%d[%d,%.]*)%s+%S")
+    if not digits then
+        return nil
+    end
+
+    return tonumber((digits:gsub("[,%.]", "")))
+end
+
+local function FirstFontStringText(frame)
+    for _, region in ipairs({ frame:GetRegions() }) do
+        if region:GetObjectType() == "FontString" then
+            return region:IsVisible() and region:GetText() or nil
+        end
+    end
+
+    return nil
+end
+
+local function FindLogCountHeader(frame)
+    local children = { frame:GetChildren() }
+    if #children < 4 or #children > 12 then
+        return nil
+    end
+
+    local texts = {}
+    for index, child in ipairs(children) do
+        texts[index] = child:IsVisible() and FirstFontStringText(child) or false
+    end
+
+    -- [label] [N Items] [label] [M Items]
+    for index = 1, #texts - 3 do
+        local postingText, skippingText = texts[index + 1], texts[index + 3]
+        if texts[index] and not LeadingNumber(texts[index])
+            and texts[index + 2] and not LeadingNumber(texts[index + 2]) then
+            local posting, skipping = LeadingNumber(postingText), LeadingNumber(skippingText)
+            if posting and skipping then
+                return posting, skipping
+            end
+        end
+    end
+
+    return nil
+end
+
+function AceDetective:ReadLogEntryCount(button)
+    local root = button
+    for _ = 1, PROGRESS_SEARCH_MAX_ANCESTORS do
+        local parent = root:GetParent()
+        if not parent or parent == UIParent then
+            break
+        end
+        root = parent
+    end
+
+    local queue = { root }
+    local head, visited = 1, 0
+    while queue[head] and visited < PROGRESS_SEARCH_MAX_NODES do
+        local frame = queue[head]
+        head = head + 1
+        visited = visited + 1
+
+        if frame:IsVisible() then
+            local posting, skipping = SafeCall(FindLogCountHeader, frame)
+            if posting then
+                return posting + skipping
+            end
+
+            local children = { frame:GetChildren() }
+            if #children <= PROGRESS_SEARCH_MAX_CHILDREN then
+                for _, child in ipairs(children) do
+                    queue[#queue + 1] = child
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+function AceDetective:ClearScanCheck()
+    local state = self.state
+    state.scanExpected = nil
+    state.scanActual = nil
+    state.scanComplete = nil
+    state.scanMissing = nil
+    state.scanEvalAt = nil
+    state.scanEvalTries = 0
+end
+
+-- Compares the items TSM should have scanned (counted from the bags when the scan started)
+-- with the items it logged. Informational only: it never blocks posting.
+function AceDetective:EvaluateScanCompleteness(button)
+    local state = self.state
+    local actual = self:ReadLogEntryCount(button)
+    if not actual then
+        state.scanEvalTries = state.scanEvalTries + 1
+        -- Could not read TSM's counters: leave the result unknown rather than guess.
+        state.scanEvalAt = state.scanEvalTries < SCAN_EVAL_MAX_TRIES and (GetTime() + SCAN_EVAL_RETRY_SECONDS) or nil
+        return
+    end
+
+    state.scanEvalAt = nil
+    state.scanActual = actual
+    state.scanMissing = math.max(0, state.scanExpected - actual)
+    state.scanComplete = actual >= state.scanExpected
+
+    if self.db.debug then
+        self:Print(("Scan check: expected %d items, TSM processed %d: %s"):format(
+            state.scanExpected, actual, state.scanComplete and "complete" or "PARTIAL"))
+    end
+end
+
 function AceDetective:PrintProgressDebug()
     local button = _G.TSMAuctioningBtn
     if not button then
@@ -597,8 +730,11 @@ function AceDetective:PrintProgressDebug()
     self:Print(("Bar text: %q, x/y: %s/%s, fill: %s"):format(
         tostring(reading.text), tostring(reading.current), tostring(reading.total),
         reading.fraction and ("%d%%"):format(reading.fraction * 100 + 0.5) or "n/a"))
-    self:Print(("Has fill mask: %s, estimated scan items: %s"):format(
-        tostring(self.progressBar.mask ~= nil), tostring(self:EstimateScanItemCount())))
+    self:Print(("Has fill mask: %s, items in bags TSM should scan: %s, items TSM has logged: %s"):format(
+        tostring(self.progressBar.mask ~= nil), tostring(self:EstimateScanItemCount()),
+        tostring(self:ReadLogEntryCount(button))))
+    self:Print(("Last scan check: complete=%s, missing=%s"):format(
+        tostring(self.state.scanComplete), tostring(self.state.scanMissing)))
 end
 
 function AceDetective:RefreshTSMState()
@@ -624,16 +760,38 @@ function AceDetective:RefreshTSMState()
     elseif state.scanItemEstimate == nil then
         -- Worked out once per scan, when it starts, so bag changes while scanning do not move it.
         state.scanItemEstimate = self:EstimateScanItemCount() or false
+        self:ClearScanCheck()
+        state.scanExpected = state.scanItemEstimate or nil
     end
+
+    if scanning then
+        state.scanLastPercent = progressPercent
+    elseif state.wasScanning and tsmPostReady and state.scanExpected
+        and state.scanLastPercent >= SCAN_DONE_PERCENT then
+        -- The scan just finished; give TSM a moment to update its counters, then compare.
+        state.scanEvalAt = GetTime() + SCAN_EVAL_DELAY_SECONDS
+        state.scanEvalTries = 0
+    end
+    state.wasScanning = scanning
+
+    if not tsmScanVisible then
+        self:ClearScanCheck()
+    elseif state.scanEvalAt and GetTime() >= state.scanEvalAt then
+        self:EvaluateScanCompleteness(button)
+    end
+    local scanComplete = state.scanComplete
 
     if state.auctionHouseOpen == auctionHouseOpen
         and state.tsmScanVisible == tsmScanVisible
         and state.tsmPostReady == tsmPostReady
         and state.tsmProgressCurrent == progressCurrent
         and state.tsmProgressTotal == progressTotal
-        and state.tsmProgressPercent == progressPercent then
+        and state.tsmProgressPercent == progressPercent
+        and state.appliedScanComplete == scanComplete then
         return
     end
+
+    state.appliedScanComplete = scanComplete
 
     state.auctionHouseOpen = auctionHouseOpen
     state.tsmScanVisible = tsmScanVisible
@@ -651,7 +809,11 @@ function AceDetective:ApplyTSMStatus()
 
     local state = self.state
     local windowLabel, windowColor = "Closed", self:GetTSMColor("inactive")
-    if state.tsmPostReady then
+    if state.tsmScanVisible and state.scanComplete == false then
+        -- TSM did not scan everything it should have. Posting is still allowed.
+        windowLabel = "Partial"
+        windowColor = self:GetTSMColor("scan_partial")
+    elseif state.tsmPostReady then
         windowLabel = "Posting"
         windowColor = self:GetTSMColor("posting_auctions")
     elseif state.tsmScanVisible then

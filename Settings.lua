@@ -463,6 +463,7 @@ function AceDetective:PopulateSettingsTab(tab, key)
                 { status = "inactive", label = "TSM inactive" },
                 { status = "post_ready", label = "Ready to post" },
                 { status = "post_not_ready", label = "Not ready to post" },
+                { status = "scan_partial", label = "Partial scan (items skipped)" },
             }
 
             for _, option in ipairs(tsmColorOptions) do
