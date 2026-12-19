@@ -153,7 +153,8 @@ local function CreateColorSwatch(cursor, label, color, onColorChanged)
     return swatch
 end
 
-local function CreateSlider(cursor, label, value, minimum, maximum, step, onValueChanged)
+local function CreateSlider(cursor, label, value, minimum, maximum, step, onValueChanged, valueFormat)
+    valueFormat = valueFormat or "%.2f"
     local name = NextControlName("Slider")
     local slider = CreateFrame("Slider", name, cursor.parent, "OptionsSliderTemplate")
     slider:SetPoint("TOPLEFT", cursor.parent, "TOPLEFT", cursor.x + 4, cursor.y - 18)
@@ -173,13 +174,13 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
     editBox:SetSize(46, 20)
     editBox:SetPoint("LEFT", slider, "RIGHT", 18, 0)
     editBox:SetAutoFocus(false)
-    editBox:SetText(("%.2f"):format(value))
+    editBox:SetText((valueFormat):format(value))
     editBox:SetCursorPosition(0)
 
     local function ApplyValue(rawValue, source)
         local numericValue = tonumber(rawValue)
         if not numericValue then
-            editBox:SetText(("%.2f"):format(slider:GetValue()))
+            editBox:SetText((valueFormat):format(slider:GetValue()))
             editBox:ClearFocus()
             return
         end
@@ -191,7 +192,7 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
                 return
             end
         end
-        editBox:SetText(("%.2f"):format(steppedValue))
+        editBox:SetText((valueFormat):format(steppedValue))
         editBox:SetCursorPosition(0)
         onValueChanged(steppedValue)
     end
@@ -205,7 +206,7 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
         box:ClearFocus()
     end)
     editBox:SetScript("OnEscapePressed", function(box)
-        box:SetText(("%.2f"):format(slider:GetValue()))
+        box:SetText((valueFormat):format(slider:GetValue()))
         box:ClearFocus()
     end)
     editBox:SetScript("OnEditFocusLost", function(box)
@@ -248,21 +249,7 @@ local function CreateCollapsibleSection(cursor, title, collapsedKey)
 end
 
 local function ResetFrameSettings(addon)
-    addon.db.frame.point = "CENTER"
-    addon.db.frame.relativePoint = "CENTER"
-    addon.db.frame.x = 0
-    addon.db.frame.y = 160
-    addon.db.frame.width = 260
-    addon.db.frame.height = 140
-    addon.db.frame.scale = 1
-    addon.db.frame.parts.highlightBox = 1
-    addon.db.frame.parts.eventName = 1
-    addon.db.frame.parts.eventStats = 1
-    addon.db.frame.parts.eventCategory = 1
-    addon:RestoreFramePosition()
-    addon:RestoreFrameSize()
-    addon:RestoreFrameScale()
-    addon:ApplyFramePartScales()
+    addon:ResetFrameSettings()
     addon:RefreshSettingsTab()
 end
 
@@ -393,6 +380,14 @@ function AceDetective:PopulateSettingsTab(tab, key)
             self.db.locked = checked
             self:UpdateFrameLock()
         end)
+        CreateCheckButton(cursor, "Show title bar", self.db.frame.showHeader ~= false, function(checked)
+            self.db.frame.showHeader = checked
+            self:LayoutStatusFrame()
+        end)
+        CreateSlider(cursor, "Frame scale", self.db.frame.scale or 1, 0.5, 2, 0.05, function(value)
+            self.db.frame.scale = value
+            self:RestoreFrameScale()
+        end)
         CreateButton(cursor, "Reset Frame", function()
             ResetFrameSettings(self)
         end)
@@ -405,6 +400,10 @@ function AceDetective:PopulateSettingsTab(tab, key)
             bodyCursor.width = 300
 
             local parts = self.db.frame.parts
+            CreateSlider(bodyCursor, "Colour box size", self:GetBoxSize(), 6, 32, 1, function(value)
+                self.db.frame.boxSize = value
+                self:LayoutStatusFrame()
+            end, "%d")
             CreateSlider(bodyCursor, "Highlight box height", parts.highlightBox, 0.75, 1.75, 0.05, function(value)
                 parts.highlightBox = value
                 self:ApplyFramePartScales()
@@ -432,7 +431,8 @@ function AceDetective:PopulateSettingsTab(tab, key)
             bodyCursor.y = -2
             bodyCursor.width = 300
 
-            CreateText(bodyCursor, "Mailbox status updates after mailbox, bag, and inventory-full events. TSM activity is checked every 0.2 seconds while the addon is enabled.")
+            CreateText(bodyCursor, "Mailbox status follows mailbox, mail-taking, bag and inventory-full events. Profession bags are not counted as free space. Auction House open/close comes from game events; TSM state and scan progress are checked every 0.2 seconds.")
+            StepCursor(bodyCursor, 44)
             CreateCheckButton(bodyCursor, "Use mailbox error fallback", self.db.mailboxErrorFallback, function(checked)
                 self.db.mailboxErrorFallback = checked
             end)
