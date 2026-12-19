@@ -55,10 +55,10 @@ local PROGRESS_SEARCH_INTERVAL_SECONDS = 1
 local PROGRESS_SEARCH_MAX_NODES = 3000
 local PROGRESS_SEARCH_MAX_CHILDREN = 40
 local PROGRESS_SEARCH_MAX_ANCESTORS = 12
-local SCAN_DONE_PERCENT = 90
-local SCAN_EVAL_DELAY_SECONDS = 0.6
-local SCAN_EVAL_RETRY_SECONDS = 0.5
-local SCAN_EVAL_MAX_TRIES = 8
+-- A scan is "partial" when it ended with the progress bar clearly short of the end. The
+-- last bar reading before the end sits in the final query, at least (N-1)/N of the way, so
+-- allow for that; the cap keeps a wrong item estimate from causing false alarms.
+local SCAN_COMPLETE_MAX_THRESHOLD = 60
 local PROGRESS_PATTERN = "(%d+)%s*/%s*(%d+)"
 
 -- Old defaults that are moved to new values once, when upgrading saved settings.
@@ -136,13 +136,10 @@ function AceDetective:OnInitialize()
         tsmProgressPercent = nil,
         scanItemEstimate = nil,
         scanExpected = nil,
-        scanActual = nil,
+        scanMaxPercent = 0,
         scanComplete = nil,
-        scanMissing = nil,
         scanLastPercent = 0,
         wasScanning = false,
-        scanEvalAt = nil,
-        scanEvalTries = 0,
     }
 
     self:RegisterChatCommand("acedetective", "HandleSlashCommand")
@@ -717,33 +714,25 @@ end
 function AceDetective:ClearScanCheck()
     local state = self.state
     state.scanExpected = nil
-    state.scanActual = nil
+    state.scanMaxPercent = 0
     state.scanComplete = nil
-    state.scanMissing = nil
-    state.scanEvalAt = nil
-    state.scanEvalTries = 0
 end
 
--- Compares the items TSM should have scanned (counted from the bags when the scan started)
--- with the items it logged. Informational only: it never blocks posting.
-function AceDetective:EvaluateScanCompleteness(button)
+-- Decides whether the scan ran to the end. Skipped items (price too low, keep quantity, etc.)
+-- are still scanned, so only the scan itself is judged, never how many items will be posted.
+-- Informational only: it never blocks posting.
+function AceDetective:FinishScanCheck()
     local state = self.state
-    local actual = self:ReadLogEntryCount(button)
-    if not actual then
-        state.scanEvalTries = state.scanEvalTries + 1
-        -- Could not read TSM's counters: leave the result unknown rather than guess.
-        state.scanEvalAt = state.scanEvalTries < SCAN_EVAL_MAX_TRIES and (GetTime() + SCAN_EVAL_RETRY_SECONDS) or nil
-        return
+    local threshold = SCAN_COMPLETE_MAX_THRESHOLD
+    if state.scanExpected and state.scanExpected > 1 then
+        threshold = math.min(threshold, 100 * (1 - 1 / state.scanExpected) - 2)
     end
 
-    state.scanEvalAt = nil
-    state.scanActual = actual
-    state.scanMissing = math.max(0, state.scanExpected - actual)
-    state.scanComplete = actual >= state.scanExpected
+    state.scanComplete = state.scanMaxPercent >= threshold
 
     if self.db.debug then
-        self:Print(("Scan check: expected %d items, TSM processed %d: %s"):format(
-            state.scanExpected, actual, state.scanComplete and "complete" or "PARTIAL"))
+        self:Print(("Scan check: reached %d%% (needed %d%%): %s"):format(
+            state.scanMaxPercent, threshold, state.scanComplete and "complete" or "PARTIAL"))
     end
 end
 
@@ -771,8 +760,8 @@ function AceDetective:PrintProgressDebug()
     self:Print(("Has fill mask: %s, items in bags TSM should scan: %s, items TSM has logged: %s"):format(
         tostring(self.progressBar.mask ~= nil), tostring(self:EstimateScanItemCount()),
         tostring(self:ReadLogEntryCount(button))))
-    self:Print(("Last scan check: complete=%s, missing=%s"):format(
-        tostring(self.state.scanComplete), tostring(self.state.scanMissing)))
+    self:Print(("Last scan check: complete=%s, highest progress seen=%d%%"):format(
+        tostring(self.state.scanComplete), self.state.scanMaxPercent or 0))
 end
 
 function AceDetective:RefreshTSMState()
@@ -793,6 +782,11 @@ function AceDetective:RefreshTSMState()
 
     local state = self.state
     local scanning = tsmScanVisible and not tsmPostReady and progressPercent ~= nil and progressTotal == nil
+    -- The bar dropping back means a new scan started without the old one being seen to end.
+    if scanning and progressPercent < state.scanLastPercent - 30 then
+        state.scanItemEstimate = nil
+    end
+
     if not scanning then
         state.scanItemEstimate = nil
     elseif state.scanItemEstimate == nil then
@@ -804,18 +798,18 @@ function AceDetective:RefreshTSMState()
 
     if scanning then
         state.scanLastPercent = progressPercent
-    elseif state.wasScanning and tsmPostReady and state.scanExpected
-        and state.scanLastPercent >= SCAN_DONE_PERCENT then
-        -- The scan just finished; give TSM a moment to update its counters, then compare.
-        state.scanEvalAt = GetTime() + SCAN_EVAL_DELAY_SECONDS
-        state.scanEvalTries = 0
+        state.scanMaxPercent = math.max(state.scanMaxPercent, progressPercent)
+        -- Nothing to post leaves the bar at 100% instead of switching to posting.
+        if progressPercent >= 100 and state.scanComplete == nil then
+            self:FinishScanCheck()
+        end
+    elseif state.wasScanning and tsmPostReady and state.scanComplete == nil then
+        self:FinishScanCheck()
     end
     state.wasScanning = scanning
 
     if not tsmScanVisible then
         self:ClearScanCheck()
-    elseif state.scanEvalAt and GetTime() >= state.scanEvalAt then
-        self:EvaluateScanCompleteness(button)
     end
     local scanComplete = state.scanComplete
 
