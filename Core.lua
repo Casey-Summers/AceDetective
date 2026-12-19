@@ -10,6 +10,7 @@ local DEFAULT_DB = {
     locked = false,
     debug = false,
     mailboxErrorFallback = true,
+    blockedLog = {},
     statusColors = {
         ready = { 0.48, 0.78, 1.00 },
         mailbox_open = { 0.94, 0.74, 0.30 },
@@ -67,12 +68,6 @@ local LEGACY_COLOR_MIGRATIONS = {
     { key = "post_not_ready", old = { 1.00, 0.25, 0.20 } },
 }
 
-local MAIL_TAKE_FUNCTIONS = {
-    "TakeInboxItem",
-    "TakeInboxMoney",
-    "AutoLootMailItem",
-}
-
 local STATUS = {
     READY = "ready",
     MAILBOX_OPEN = "mailbox_open",
@@ -127,7 +122,7 @@ function AceDetective:OnInitialize()
         mailboxOpen = false,
         mailActiveUntil = 0,
         mailContextUntil = 0,
-        inboxCount = nil,
+        inboxSignature = nil,
         fullLatched = false,
         fullLatchSlots = 0,
         freeSlots = 0,
@@ -177,8 +172,9 @@ function AceDetective:OnEnable()
     self:RegisterEvent("UI_ERROR_MESSAGE")
     self:RegisterEvent("AUCTION_HOUSE_SHOW")
     self:RegisterEvent("AUCTION_HOUSE_CLOSED")
+    self:RegisterEvent("ADDON_ACTION_FORBIDDEN", "OnProtectedAction")
+    self:RegisterEvent("ADDON_ACTION_BLOCKED", "OnProtectedAction")
 
-    self:HookMailFunctions()
     self:RefreshFreeSlots()
     self:CreateStatusFrame()
     self:RegisterSettingsPanel()
@@ -190,37 +186,64 @@ function AceDetective:OnDisable()
     self:StopObserver()
 end
 
--- Mail ----------------------------------------------------------------------
+-- Protected actions --------------------------------------------------------
 
-function AceDetective:HookMailFunctions()
-    if self.mailHooksInstalled then
+-- Blizzard raises these events when insecure code touches a protected function. The first
+-- argument is the last addon in the call path, which is not always the one at fault, so
+-- both it and the function are recorded for diagnosis (/acedetective blocked).
+function AceDetective:OnProtectedAction(event, tainted, protectedFunction)
+    if tainted ~= ADDON_NAME then
         return
     end
 
-    for _, name in ipairs(MAIL_TAKE_FUNCTIONS) do
-        if type(_G[name]) == "function" then
-            hooksecurefunc(name, function()
-                self:OnMailTaken()
-            end)
-        end
+    local log = self.db.blockedLog
+    log[#log + 1] = {
+        time = date("%Y-%m-%d %H:%M:%S"),
+        event = event,
+        func = tostring(protectedFunction),
+        stack = debugstack(3, 8, 0),
+    }
+    while #log > 10 do
+        table.remove(log, 1)
     end
 
-    self.mailHooksInstalled = true
+    self:Print(("Blizzard blocked %s from calling %s. Saved for /acedetective blocked."):format(
+        ADDON_NAME, tostring(protectedFunction)))
 end
 
-function AceDetective:OnMailTaken()
-    if not self.state.mailboxOpen then
+function AceDetective:PrintBlockedLog()
+    local log = self.db.blockedLog
+    if #log == 0 then
+        self:Print("No blocked actions recorded.")
         return
     end
 
-    self:MarkMailActivity()
-    self:ApplyStatus()
+    for index = math.max(1, #log - 2), #log do
+        local entry = log[index]
+        self:Print(("%s %s: %s"):format(entry.time, entry.event, entry.func))
+        self:Print(entry.stack)
+    end
+end
+
+-- Mail ----------------------------------------------------------------------
+
+-- Collecting is detected from MAIL_INBOX_UPDATE only. Earlier versions hooked the mail-taking
+-- functions (TakeInboxItem etc.); that ran addon code inside Blizzard's protected mail path,
+-- so it was removed to keep this addon out of secure execution.
+local function InboxSignature()
+    local numShown = GetInboxNumItems and GetInboxNumItems() or 0
+    local total = numShown
+    for index = 1, numShown do
+        local _, _, _, _, money, _, _, itemCount = GetInboxHeaderInfo(index)
+        total = total + (itemCount or 0) + ((money or 0) > 0 and 1 or 0)
+    end
+    return total
 end
 
 function AceDetective:MAIL_SHOW()
     self.state.mailboxOpen = true
     self.state.mailActiveUntil = 0
-    self.state.inboxCount = nil
+    self.state.inboxSignature = nil
     self.state.fullLatched = false
     self:RefreshFreeSlots()
     self:ApplyStatus()
@@ -228,7 +251,7 @@ end
 
 function AceDetective:MAIL_CLOSED()
     self.state.mailboxOpen = false
-    self.state.inboxCount = nil
+    self.state.inboxSignature = nil
     -- Late bag updates and errors can still arrive just after closing.
     self.state.mailContextUntil = GetTime() + MAIL_ACTIVITY_GRACE_SECONDS
     self:RefreshFreeSlots()
@@ -236,12 +259,14 @@ function AceDetective:MAIL_CLOSED()
 end
 
 function AceDetective:MAIL_INBOX_UPDATE()
-    local count = GetInboxNumItems and GetInboxNumItems() or nil
-    local previous = self.state.inboxCount
-    self.state.inboxCount = count
+    local ok, signature = pcall(InboxSignature)
+    signature = ok and signature or nil
+    local previous = self.state.inboxSignature
+    self.state.inboxSignature = signature
 
-    -- The inbox fills when the mailbox opens; only a shrinking inbox means collecting.
-    if self.state.mailboxOpen and previous and count and count < previous then
+    -- The inbox fills when the mailbox opens; only a shrinking inbox (mails, attachments or
+    -- money taken) means collecting.
+    if self.state.mailboxOpen and previous and signature and signature < previous then
         self:MarkMailActivity()
     end
 
@@ -381,7 +406,15 @@ function AceDetective:StopObserver()
 end
 
 function AceDetective:ObserverTick()
-    self:RefreshTSMState()
+    -- The Auction House is not used in combat, and not touching UI frames there keeps this
+    -- addon away from protected frames.
+    if not InCombatLockdown() then
+        local ok, err = pcall(self.RefreshTSMState, self)
+        if not ok and self.db.debug and err ~= self.lastObserverError then
+            self.lastObserverError = err
+            self:Print("TSM check failed: " .. tostring(err))
+        end
+    end
 
     -- Time-based mail states (collecting ending) change without any event.
     if self:GetComputedStatus() ~= self.state.status then
@@ -397,6 +430,11 @@ end
 --     the width of a mask texture on the bar. There is no integer total, so the fraction is
 --     shown as a percentage.
 local BAR_MASK_INSET = 2
+
+-- Forbidden frames cannot be touched by addon code at all, so never walk into them.
+local function IsUsable(frame)
+    return frame and not (frame.IsForbidden and frame:IsForbidden())
+end
 
 local function SafeCall(func, ...)
     local ok, a, b, c, d = pcall(func, ...)
@@ -469,7 +507,7 @@ local function SearchProgressBar(root)
         head = head + 1
         visited = visited + 1
 
-        if frame:IsVisible() then
+        if IsUsable(frame) and frame:IsVisible() then
             local found = SafeCall(InspectBarFrame, frame)
             if found then
                 return found
@@ -489,7 +527,7 @@ local function SearchProgressBar(root)
 end
 
 local function ReadBar(bar)
-    if not bar or not bar.frame:IsVisible() then
+    if not bar or not IsUsable(bar.frame) or not bar.frame:IsVisible() then
         return nil
     end
 
@@ -515,7 +553,7 @@ function AceDetective:FindTSMProgressBar(button)
     local root = button
     for _ = 1, PROGRESS_SEARCH_MAX_ANCESTORS do
         local parent = root:GetParent()
-        if not parent or parent == UIParent then
+        if not IsUsable(parent) or parent == UIParent then
             break
         end
         root = parent
@@ -645,7 +683,7 @@ function AceDetective:ReadLogEntryCount(button)
     local root = button
     for _ = 1, PROGRESS_SEARCH_MAX_ANCESTORS do
         local parent = root:GetParent()
-        if not parent or parent == UIParent then
+        if not IsUsable(parent) or parent == UIParent then
             break
         end
         root = parent
@@ -658,7 +696,7 @@ function AceDetective:ReadLogEntryCount(button)
         head = head + 1
         visited = visited + 1
 
-        if frame:IsVisible() then
+        if IsUsable(frame) and frame:IsVisible() then
             local posting, skipping = SafeCall(FindLogCountHeader, frame)
             if posting then
                 return posting + skipping
@@ -911,6 +949,9 @@ function AceDetective:HandleSlashCommand(input)
     elseif command == "reset" then
         self:ResetFrameSettings()
         self:ResetStatusColors()
+    elseif command == "blocked" then
+        self:PrintBlockedLog()
+        return
     elseif command == "progress" then
         self:PrintProgressDebug()
         return
@@ -921,7 +962,7 @@ function AceDetective:HandleSlashCommand(input)
         self:OpenSettingsPanel()
         return
     else
-        self:Print("Commands: show, hide, lock, unlock, reset, debug, progress, settings")
+        self:Print("Commands: show, hide, lock, unlock, reset, debug, progress, blocked, settings")
         return
     end
 

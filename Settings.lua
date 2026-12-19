@@ -103,28 +103,21 @@ local function OpenColorPicker(color, setColor)
         setColor(red, green, blue)
     end
 
-    if ColorPickerFrame.SetupColorPickerAndShow then
-        ColorPickerFrame:SetupColorPickerAndShow({
-            r = color[1],
-            g = color[2],
-            b = color[3],
-            hasOpacity = false,
-            swatchFunc = ApplyPickerColor,
-            cancelFunc = function(previousValues)
-                local cancelled = previousValues or previous
-                setColor(cancelled.r, cancelled.g, cancelled.b)
-            end,
-        })
-    else
-        ColorPickerFrame.func = ApplyPickerColor
-        ColorPickerFrame.cancelFunc = function()
-            setColor(previous.r, previous.g, previous.b)
-        end
-        ColorPickerFrame.hasOpacity = false
-        ColorPickerFrame.previousValues = previous
-        ColorPickerFrame:SetColorRGB(color[1], color[2], color[3])
-        ColorPickerFrame:Show()
+    if not ColorPickerFrame.SetupColorPickerAndShow then
+        return
     end
+
+    ColorPickerFrame:SetupColorPickerAndShow({
+        r = color[1],
+        g = color[2],
+        b = color[3],
+        hasOpacity = false,
+        swatchFunc = ApplyPickerColor,
+        cancelFunc = function(previousValues)
+            local cancelled = previousValues or previous
+            setColor(cancelled.r, cancelled.g, cancelled.b)
+        end,
+    })
 end
 
 -- One compact "[swatch] label" cell. Clicking it opens the colour picker.
@@ -321,6 +314,12 @@ function AceDetective:RegisterSettingsPanel()
 end
 
 function AceDetective:OpenSettingsPanel()
+    -- Blizzard's settings window is protected in combat; opening it then would be blocked.
+    if InCombatLockdown() then
+        self:Print("Settings cannot be opened in combat.")
+        return
+    end
+
     self:CreateSettingsFrame()
 
     if Settings and self.settingsCategoryID then

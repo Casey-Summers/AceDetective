@@ -127,6 +127,7 @@ function AceDetective:CreateStatusFrame()
     frame:SetClampedToScreen(true)
     frame:SetMovable(true)
     frame:SetResizable(true)
+    frame:SetUserPlaced(false)
     frame:EnableMouse(true)
     frame:RegisterForDrag("LeftButton")
     frame:SetFrameStrata("MEDIUM")
@@ -202,6 +203,7 @@ function AceDetective:CreateStatusFrame()
 
     frame:SetScript("OnDragStop", function()
         frame:StopMovingOrSizing()
+        frame:SetUserPlaced(false)
         self:SaveFramePosition()
     end)
 
@@ -214,6 +216,7 @@ function AceDetective:CreateStatusFrame()
 
     resizeHandle:SetScript("OnMouseUp", function()
         frame:StopMovingOrSizing()
+        frame:SetUserPlaced(false)
         self.isSizing = false
         self:SaveFrameSize()
         self:SaveFramePosition()
