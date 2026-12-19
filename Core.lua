@@ -134,6 +134,7 @@ function AceDetective:OnInitialize()
         tsmProgressCurrent = nil,
         tsmProgressTotal = nil,
         tsmProgressPercent = nil,
+        scanItemEstimate = nil,
     }
 
     self:RegisterChatCommand("acedetective", "HandleSlashCommand")
@@ -537,6 +538,44 @@ function AceDetective:RefreshTSMProgress(button)
     return nil
 end
 
+-- TSM scans one query per distinct base item that is in a TSM group and can be posted, and
+-- only keeps the 0-1 fraction of those queries. The inventory is the one place the query
+-- count can be worked out from, so count the same thing: distinct, tradeable base items in
+-- bags that belong to a TSM group. This is an estimate (TSM also drops items whose
+-- operation says not to post, and only scans the groups you picked).
+local function BaseItemString(itemString)
+    return itemString and (itemString:match("^([ip]:%d+)") or itemString)
+end
+
+function AceDetective:EstimateScanItemCount()
+    local api = _G.TSM_API
+    if not api or not api.ToItemString or not api.GetGroupPathByItem
+        or not C_Container or not C_Container.GetContainerItemInfo then
+        return nil
+    end
+
+    local seen, count = {}, 0
+    local lastBag = (NUM_BAG_SLOTS or 4) + (NUM_REAGENTBAG_SLOTS or 0)
+    for bagID = 0, lastBag do
+        for slot = 1, (C_Container.GetContainerNumSlots(bagID) or 0) do
+            local info = C_Container.GetContainerItemInfo(bagID, slot)
+            if info and info.hyperlink and not info.isBound then
+                local itemString = SafeCall(api.ToItemString, info.hyperlink)
+                local base = BaseItemString(itemString)
+                if base and not seen[base] then
+                    seen[base] = true
+                    local path = SafeCall(api.GetGroupPathByItem, itemString)
+                    if path and path ~= "" then
+                        count = count + 1
+                    end
+                end
+            end
+        end
+    end
+
+    return count > 0 and count or nil
+end
+
 function AceDetective:PrintProgressDebug()
     local button = _G.TSMAuctioningBtn
     if not button then
@@ -558,7 +597,8 @@ function AceDetective:PrintProgressDebug()
     self:Print(("Bar text: %q, x/y: %s/%s, fill: %s"):format(
         tostring(reading.text), tostring(reading.current), tostring(reading.total),
         reading.fraction and ("%d%%"):format(reading.fraction * 100 + 0.5) or "n/a"))
-    self:Print(("Has fill mask: %s"):format(tostring(self.progressBar.mask ~= nil)))
+    self:Print(("Has fill mask: %s, estimated scan items: %s"):format(
+        tostring(self.progressBar.mask ~= nil), tostring(self:EstimateScanItemCount())))
 end
 
 function AceDetective:RefreshTSMState()
@@ -578,6 +618,14 @@ function AceDetective:RefreshTSMState()
     local progressPercent = reading and reading.fraction and math.floor(reading.fraction * 100 + 0.5) or nil
 
     local state = self.state
+    local scanning = tsmScanVisible and not tsmPostReady and progressPercent ~= nil and progressTotal == nil
+    if not scanning then
+        state.scanItemEstimate = nil
+    elseif state.scanItemEstimate == nil then
+        -- Worked out once per scan, when it starts, so bag changes while scanning do not move it.
+        state.scanItemEstimate = self:EstimateScanItemCount() or false
+    end
+
     if state.auctionHouseOpen == auctionHouseOpen
         and state.tsmScanVisible == tsmScanVisible
         and state.tsmPostReady == tsmPostReady
@@ -619,7 +667,14 @@ function AceDetective:ApplyTSMStatus()
         if state.tsmProgressTotal then
             progressText = ("%d / %d"):format(state.tsmProgressCurrent, state.tsmProgressTotal)
         elseif state.tsmProgressPercent and not state.tsmPostReady then
-            progressText = ("%d%%"):format(state.tsmProgressPercent)
+            local estimate = state.scanItemEstimate
+            if estimate then
+                local percent = state.tsmProgressPercent
+                local current = percent >= 100 and estimate or math.min(estimate, math.floor(percent / 100 * estimate) + 1)
+                progressText = ("~%d / %d"):format(current, estimate)
+            else
+                progressText = ("%d%%"):format(state.tsmProgressPercent)
+            end
         end
     end
 
