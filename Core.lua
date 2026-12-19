@@ -49,10 +49,10 @@ AceDetective.DEFAULT_DB = DEFAULT_DB
 
 local MAIL_ACTIVITY_GRACE_SECONDS = 8
 local OBSERVER_INTERVAL_SECONDS = 0.2
-local PROGRESS_SEARCH_INTERVAL_SECONDS = 0.5
-local PROGRESS_SEARCH_MAX_NODES = 300
-local PROGRESS_SEARCH_MAX_DEPTH = 5
-local PROGRESS_SEARCH_MAX_ANCESTORS = 3
+local PROGRESS_SEARCH_INTERVAL_SECONDS = 1
+local PROGRESS_SEARCH_MAX_NODES = 3000
+local PROGRESS_SEARCH_MAX_CHILDREN = 40
+local PROGRESS_SEARCH_MAX_ANCESTORS = 12
 local PROGRESS_PATTERN = "(%d+)%s*/%s*(%d+)"
 
 -- Old defaults that are moved to new values once, when upgrading saved settings.
@@ -133,6 +133,7 @@ function AceDetective:OnInitialize()
         tsmPostReady = false,
         tsmProgressCurrent = nil,
         tsmProgressTotal = nil,
+        tsmProgressPercent = nil,
     }
 
     self:RegisterChatCommand("acedetective", "HandleSlashCommand")
@@ -341,7 +342,7 @@ end
 
 function AceDetective:AUCTION_HOUSE_CLOSED()
     self.state.auctionHouseEventOpen = false
-    self.progressRegion = nil
+    self.progressBar = nil
     self:RefreshTSMState()
 end
 
@@ -374,114 +375,190 @@ function AceDetective:ObserverTick()
     end
 end
 
-local function ReadProgress(region)
-    if not region or not region:IsVisible() then
+-- TSM does not expose scan/post progress through TSM_API, and its progress state lives in
+-- private locals. The only readable source is TSM's own progress bar in the Auctioning
+-- scan frame:
+--   * Posting/Canceling: its text is "Posting 3 / 40" (TSM's real processed / total).
+--   * Scanning: TSM only keeps a 0-1 fraction (queries scanned / total queries), drawn as
+--     the width of a mask texture on the bar. There is no integer total, so the fraction is
+--     shown as a percentage.
+local BAR_MASK_INSET = 2
+
+local function SafeCall(func, ...)
+    local ok, a, b, c, d = pcall(func, ...)
+    if ok then
+        return a, b, c, d
+    end
+    return nil
+end
+
+local function ParseProgressText(text)
+    if type(text) ~= "string" then
         return nil
     end
 
-    local objectType = region:GetObjectType()
-    if objectType == "FontString" then
-        local text = region:GetText()
-        if type(text) ~= "string" then
-            return nil
-        end
-
-        local current, total = text:match(PROGRESS_PATTERN)
-        current, total = tonumber(current), tonumber(total)
-        if current and total and total > 0 and current <= total then
-            return current, total
-        end
-    elseif objectType == "StatusBar" then
-        local minimum, maximum = region:GetMinMaxValues()
-        local range = (maximum or 0) - (minimum or 0)
-        -- Ignore 0-1 percentage bars; they carry no item count.
-        if range >= 2 and range == math.floor(range) then
-            return math.floor(region:GetValue() - minimum + 0.5), range
-        end
+    local current, total = text:match(PROGRESS_PATTERN)
+    current, total = tonumber(current), tonumber(total)
+    if current and total and total > 0 and current <= total then
+        return current, total
     end
 
     return nil
 end
 
-local function SearchProgress(root)
-    local queue = { { frame = root, depth = 0 } }
+-- TSM's progress bar draws a texture pinned to the right edge (inset 2px top and bottom)
+-- whose width is the part of the bar that is NOT filled yet.
+local function IsBarMask(texture)
+    if texture:GetObjectType() ~= "Texture" or texture:GetNumPoints() ~= 2 then
+        return false
+    end
+
+    local point1, _, _, x1, y1 = texture:GetPoint(1)
+    local point2, _, _, x2, y2 = texture:GetPoint(2)
+    local isPair = (point1 == "TOPRIGHT" and point2 == "BOTTOMRIGHT")
+        or (point1 == "BOTTOMRIGHT" and point2 == "TOPRIGHT")
+    return isPair
+        and math.abs((x1 or 0) + BAR_MASK_INSET) < 0.5
+        and math.abs((x2 or 0) + BAR_MASK_INSET) < 0.5
+        and math.abs(math.abs(y1 or 0) - BAR_MASK_INSET) < 0.5
+        and math.abs(math.abs(y2 or 0) - BAR_MASK_INSET) < 0.5
+end
+
+local function InspectBarFrame(frame)
+    local text, mask
+    for _, region in ipairs({ frame:GetRegions() }) do
+        local objectType = region:GetObjectType()
+        if objectType == "FontString" and not text then
+            text = region
+        elseif objectType == "Texture" and not mask and SafeCall(IsBarMask, region) then
+            mask = region
+        end
+    end
+
+    if mask and text then
+        return { frame = frame, text = text, mask = mask }
+    end
+
+    if text and ParseProgressText(text:GetText()) then
+        return { frame = frame, text = text }
+    end
+
+    return nil
+end
+
+local function SearchProgressBar(root)
+    local queue = { root }
     local head, visited = 1, 0
 
     while queue[head] and visited < PROGRESS_SEARCH_MAX_NODES do
-        local node = queue[head]
+        local frame = queue[head]
         head = head + 1
         visited = visited + 1
 
-        local frame = node.frame
         if frame:IsVisible() then
-            if ReadProgress(frame) then
-                return frame
+            local found = SafeCall(InspectBarFrame, frame)
+            if found then
+                return found
             end
 
-            for _, region in ipairs({ frame:GetRegions() }) do
-                if ReadProgress(region) then
-                    return region
-                end
-            end
-
-            if node.depth < PROGRESS_SEARCH_MAX_DEPTH then
-                for _, child in ipairs({ frame:GetChildren() }) do
-                    queue[#queue + 1] = { frame = child, depth = node.depth + 1 }
+            local children = { frame:GetChildren() }
+            -- Big containers are item lists/tables, never the progress bar.
+            if #children <= PROGRESS_SEARCH_MAX_CHILDREN then
+                for _, child in ipairs(children) do
+                    queue[#queue + 1] = child
                 end
             end
         end
     end
 
-    return nil
+    return nil, visited
 end
 
--- Finds TSM's "x / y" progress text near its post button, searching outward.
-function AceDetective:FindTSMProgressRegion(button)
-    local root = button:GetParent()
-    for _ = 1, PROGRESS_SEARCH_MAX_ANCESTORS do
-        if not root then
-            return nil
-        end
+local function ReadBar(bar)
+    if not bar or not bar.frame:IsVisible() then
+        return nil
+    end
 
-        local found = SearchProgress(root)
-        if found then
-            return found
-        end
-
-        root = root:GetParent()
-        if root == UIParent then
-            return nil
+    local current, total = ParseProgressText(bar.text:GetText())
+    local fraction
+    if bar.mask then
+        local barWidth = bar.frame:GetWidth() - BAR_MASK_INSET * 2
+        if barWidth > 0 then
+            if bar.mask:IsShown() then
+                fraction = 1 - bar.mask:GetWidth() / barWidth
+            else
+                fraction = 1
+            end
+            fraction = math.max(0, math.min(1, fraction))
         end
     end
 
-    return nil
+    return { current = current, total = total, fraction = fraction, text = bar.text:GetText() }
+end
+
+-- Finds TSM's progress bar by searching the whole TSM auction window from its top frame.
+function AceDetective:FindTSMProgressBar(button)
+    local root = button
+    for _ = 1, PROGRESS_SEARCH_MAX_ANCESTORS do
+        local parent = root:GetParent()
+        if not parent or parent == UIParent then
+            break
+        end
+        root = parent
+    end
+
+    return SearchProgressBar(root)
 end
 
 function AceDetective:RefreshTSMProgress(button)
     if not button then
-        self.progressRegion = nil
-        return nil, nil
+        self.progressBar = nil
+        return nil
     end
 
-    local current, total = ReadProgress(self.progressRegion)
-    if current then
-        return current, total
+    local reading = ReadBar(self.progressBar)
+    if reading then
+        return reading
     end
 
-    self.progressRegion = nil
+    self.progressBar = nil
     local now = GetTime()
     if self.nextProgressSearchAt and now < self.nextProgressSearchAt then
-        return nil, nil
+        return nil
     end
     self.nextProgressSearchAt = now + PROGRESS_SEARCH_INTERVAL_SECONDS
 
-    local ok, region = pcall(self.FindTSMProgressRegion, self, button)
-    if ok and region then
-        self.progressRegion = region
-        return ReadProgress(region)
+    local bar = SafeCall(self.FindTSMProgressBar, self, button)
+    if bar then
+        self.progressBar = bar
+        return ReadBar(bar)
     end
 
-    return nil, nil
+    return nil
+end
+
+function AceDetective:PrintProgressDebug()
+    local button = _G.TSMAuctioningBtn
+    if not button then
+        self:Print("TSMAuctioningBtn not found (TSM not loaded or Auctioning tab never opened).")
+        return
+    end
+
+    self:Print(("Button visible: %s, enabled: %s, text: %s"):format(
+        tostring(button:IsVisible()), tostring(button:IsEnabled()), tostring(button:GetText())))
+
+    self.progressBar = nil
+    self.nextProgressSearchAt = nil
+    local reading = self:RefreshTSMProgress(button)
+    if not reading then
+        self:Print("No TSM progress bar found under the button's TSM window.")
+        return
+    end
+
+    self:Print(("Bar text: %q, x/y: %s/%s, fill: %s"):format(
+        tostring(reading.text), tostring(reading.current), tostring(reading.total),
+        reading.fraction and ("%d%%"):format(reading.fraction * 100 + 0.5) or "n/a"))
+    self:Print(("Has fill mask: %s"):format(tostring(self.progressBar.mask ~= nil)))
 end
 
 function AceDetective:RefreshTSMState()
@@ -495,14 +572,18 @@ function AceDetective:RefreshTSMState()
         and button:GetText() ~= CANCEL
         or false
 
-    local progressCurrent, progressTotal = self:RefreshTSMProgress(tsmScanVisible and button or nil)
+    local reading = self:RefreshTSMProgress(tsmScanVisible and button or nil)
+    local progressCurrent = reading and reading.current
+    local progressTotal = reading and reading.total
+    local progressPercent = reading and reading.fraction and math.floor(reading.fraction * 100 + 0.5) or nil
 
     local state = self.state
     if state.auctionHouseOpen == auctionHouseOpen
         and state.tsmScanVisible == tsmScanVisible
         and state.tsmPostReady == tsmPostReady
         and state.tsmProgressCurrent == progressCurrent
-        and state.tsmProgressTotal == progressTotal then
+        and state.tsmProgressTotal == progressTotal
+        and state.tsmProgressPercent == progressPercent then
         return
     end
 
@@ -511,6 +592,7 @@ function AceDetective:RefreshTSMState()
     state.tsmPostReady = tsmPostReady
     state.tsmProgressCurrent = progressCurrent
     state.tsmProgressTotal = progressTotal
+    state.tsmProgressPercent = progressPercent
     self:ApplyTSMStatus()
 end
 
@@ -533,8 +615,12 @@ function AceDetective:ApplyTSMStatus()
     end
 
     local progressText
-    if state.tsmScanVisible and state.tsmProgressTotal then
-        progressText = ("%d / %d"):format(state.tsmProgressCurrent, state.tsmProgressTotal)
+    if state.tsmScanVisible then
+        if state.tsmProgressTotal then
+            progressText = ("%d / %d"):format(state.tsmProgressCurrent, state.tsmProgressTotal)
+        elseif state.tsmProgressPercent and not state.tsmPostReady then
+            progressText = ("%d%%"):format(state.tsmProgressPercent)
+        end
     end
 
     local postReady = state.tsmPostReady
@@ -608,6 +694,9 @@ function AceDetective:HandleSlashCommand(input)
     elseif command == "reset" then
         self:ResetFrameSettings()
         self:ResetStatusColors()
+    elseif command == "progress" then
+        self:PrintProgressDebug()
+        return
     elseif command == "debug" then
         self.db.debug = not self.db.debug
         self:Print("Debug " .. (self.db.debug and "enabled." or "disabled."))
@@ -615,7 +704,7 @@ function AceDetective:HandleSlashCommand(input)
         self:OpenSettingsPanel()
         return
     else
-        self:Print("Commands: show, hide, lock, unlock, reset, debug, settings")
+        self:Print("Commands: show, hide, lock, unlock, reset, debug, progress, settings")
         return
     end
 
