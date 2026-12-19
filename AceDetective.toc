@@ -2,7 +2,7 @@
 ## Title: AceDetective
 ## Notes: Compact task status tracking for mailbox and inventory workflows.
 ## Author: Aceca
-## Version: 0.1.0
+## Version: 0.2.0
 ## SavedVariables: AceDetectiveDB
 
 Libs\LibStub\LibStub.lua

@@ -4,12 +4,12 @@ local PANEL_WIDTH = 560
 local PANEL_HEIGHT = 640
 local CONTENT_LEFT = 18
 local CONTENT_TOP = -18
-local CONTENT_WIDTH = 340
+local CONTENT_WIDTH = 360
 
 local TABS = {
     { key = "general", label = "General" },
     { key = "frame", label = "Frame" },
-    { key = "events", label = "Events" },
+    { key = "colors", label = "Colours" },
 }
 
 local controlIndex = 0
@@ -92,19 +92,57 @@ local function CreateButton(cursor, label, onClick)
     return button
 end
 
-local function CreateColorSwatch(cursor, label, color, onColorChanged)
-    local row = CreateFrame("Frame", nil, cursor.parent)
-    row:SetPoint("TOPLEFT", cursor.parent, "TOPLEFT", cursor.x, cursor.y)
-    row:SetSize(cursor.width, 28)
+local function OpenColorPicker(color, setColor)
+    if not ColorPickerFrame then
+        return
+    end
 
-    local text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    text:SetPoint("LEFT", row, "LEFT", 0, 0)
+    local previous = { r = color[1], g = color[2], b = color[3] }
+    local function ApplyPickerColor()
+        local red, green, blue = ColorPickerFrame:GetColorRGB()
+        setColor(red, green, blue)
+    end
+
+    if not ColorPickerFrame.SetupColorPickerAndShow then
+        return
+    end
+
+    ColorPickerFrame:SetupColorPickerAndShow({
+        r = color[1],
+        g = color[2],
+        b = color[3],
+        hasOpacity = false,
+        swatchFunc = ApplyPickerColor,
+        cancelFunc = function(previousValues)
+            local cancelled = previousValues or previous
+            setColor(cancelled.r, cancelled.g, cancelled.b)
+        end,
+    })
+end
+
+-- One compact "[swatch] label" cell. Clicking it opens the colour picker.
+local function CreateColorCell(parent, x, y, width, label, color, onColorChanged)
+    local cell = CreateFrame("Button", NextControlName("ColorCell"), parent)
+    cell:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+    cell:SetSize(width, 22)
+
+    local swatch = CreateFrame("Frame", nil, cell, "BackdropTemplate")
+    swatch:SetSize(26, 16)
+    swatch:SetPoint("LEFT", cell, "LEFT", 0, 0)
+    SetBackdrop(swatch, color[1], color[2], color[3], 1)
+
+    local text = cell:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    text:SetPoint("LEFT", swatch, "RIGHT", 8, 0)
+    text:SetPoint("RIGHT", cell, "RIGHT", 0, 0)
+    text:SetJustifyH("LEFT")
     text:SetText(label)
 
-    local swatch = CreateFrame("Button", NextControlName("ColorSwatch"), row, "BackdropTemplate")
-    swatch:SetSize(30, 20)
-    swatch:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-    SetBackdrop(swatch, color[1], color[2], color[3], 1)
+    local highlight = cell:CreateTexture(nil, "BACKGROUND")
+    highlight:SetAllPoints()
+    highlight:SetColorTexture(1, 1, 1, 0.06)
+    highlight:Hide()
+    cell:SetScript("OnEnter", function() highlight:Show() end)
+    cell:SetScript("OnLeave", function() highlight:Hide() end)
 
     local function SetColor(red, green, blue)
         color[1] = Clamp(red, 0, 1)
@@ -114,46 +152,69 @@ local function CreateColorSwatch(cursor, label, color, onColorChanged)
         onColorChanged(color[1], color[2], color[3])
     end
 
-    swatch:SetScript("OnClick", function()
-        if not ColorPickerFrame then
-            return
-        end
-
-        local previous = { r = color[1], g = color[2], b = color[3] }
-        local function ApplyPickerColor()
-            local red, green, blue = ColorPickerFrame:GetColorRGB()
-            SetColor(red, green, blue)
-        end
-
-        if ColorPickerFrame.SetupColorPickerAndShow then
-            ColorPickerFrame:SetupColorPickerAndShow({
-                r = color[1],
-                g = color[2],
-                b = color[3],
-                hasOpacity = false,
-                swatchFunc = ApplyPickerColor,
-                cancelFunc = function(previousValues)
-                    local cancelled = previousValues or previous
-                    SetColor(cancelled.r, cancelled.g, cancelled.b)
-                end,
-            })
-        else
-            ColorPickerFrame.func = ApplyPickerColor
-            ColorPickerFrame.cancelFunc = function()
-                SetColor(previous.r, previous.g, previous.b)
-            end
-            ColorPickerFrame.hasOpacity = false
-            ColorPickerFrame.previousValues = previous
-            ColorPickerFrame:SetColorRGB(color[1], color[2], color[3])
-            ColorPickerFrame:Show()
-        end
+    cell:SetScript("OnClick", function()
+        OpenColorPicker(color, SetColor)
     end)
 
-    StepCursor(cursor, 34)
-    return swatch
+    return cell
 end
 
-local function CreateSlider(cursor, label, value, minimum, maximum, step, onValueChanged)
+local COLOR_COLUMNS = 2
+local COLOR_ROW_HEIGHT = 26
+local COLOR_CARD_HEADER = 26
+
+-- A titled card holding colour cells laid out in two columns.
+local function CreateColorGroup(cursor, title, options, colors, onColorChanged)
+    local rows = math.ceil(#options / COLOR_COLUMNS)
+    local height = COLOR_CARD_HEADER + rows * COLOR_ROW_HEIGHT + 6
+
+    local card = CreateFrame("Frame", nil, cursor.parent, "BackdropTemplate")
+    card:SetPoint("TOPLEFT", cursor.parent, "TOPLEFT", cursor.x, cursor.y)
+    card:SetSize(cursor.width, height)
+    SetBackdrop(card, 0.08, 0.09, 0.11, 0.94)
+
+    local heading = card:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    heading:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -8)
+    heading:SetText(title)
+    heading:SetTextColor(1, 0.82, 0.10)
+
+    local line = card:CreateTexture(nil, "ARTWORK")
+    line:SetColorTexture(0.24, 0.26, 0.30, 1)
+    line:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -(COLOR_CARD_HEADER - 4))
+    line:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -(COLOR_CARD_HEADER - 4))
+    line:SetHeight(1)
+
+    local cellWidth = math.floor((cursor.width - 20 - 12) / COLOR_COLUMNS)
+    for index, option in ipairs(options) do
+        local column = (index - 1) % COLOR_COLUMNS
+        local row = math.floor((index - 1) / COLOR_COLUMNS)
+        CreateColorCell(
+            card,
+            10 + column * (cellWidth + 12),
+            -(COLOR_CARD_HEADER + row * COLOR_ROW_HEIGHT),
+            cellWidth,
+            option.label,
+            colors[option.status],
+            onColorChanged
+        )
+    end
+
+    StepCursor(cursor, height + 8)
+    return card
+end
+
+-- A button pinned to the top-right corner of a tab, so it never falls off the bottom.
+local function CreateCornerButton(tab, label, onClick)
+    local button = CreateFrame("Button", NextControlName("Button"), tab, "UIPanelButtonTemplate")
+    button:SetSize(110, 22)
+    button:SetPoint("TOPRIGHT", tab, "TOPRIGHT", -14, -14)
+    button:SetText(label)
+    button:SetScript("OnClick", onClick)
+    return button
+end
+
+local function CreateSlider(cursor, label, value, minimum, maximum, step, onValueChanged, valueFormat)
+    valueFormat = valueFormat or "%.2f"
     local name = NextControlName("Slider")
     local slider = CreateFrame("Slider", name, cursor.parent, "OptionsSliderTemplate")
     slider:SetPoint("TOPLEFT", cursor.parent, "TOPLEFT", cursor.x + 4, cursor.y - 18)
@@ -173,13 +234,13 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
     editBox:SetSize(46, 20)
     editBox:SetPoint("LEFT", slider, "RIGHT", 18, 0)
     editBox:SetAutoFocus(false)
-    editBox:SetText(("%.2f"):format(value))
+    editBox:SetText((valueFormat):format(value))
     editBox:SetCursorPosition(0)
 
     local function ApplyValue(rawValue, source)
         local numericValue = tonumber(rawValue)
         if not numericValue then
-            editBox:SetText(("%.2f"):format(slider:GetValue()))
+            editBox:SetText((valueFormat):format(slider:GetValue()))
             editBox:ClearFocus()
             return
         end
@@ -191,7 +252,7 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
                 return
             end
         end
-        editBox:SetText(("%.2f"):format(steppedValue))
+        editBox:SetText((valueFormat):format(steppedValue))
         editBox:SetCursorPosition(0)
         onValueChanged(steppedValue)
     end
@@ -205,7 +266,7 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
         box:ClearFocus()
     end)
     editBox:SetScript("OnEscapePressed", function(box)
-        box:SetText(("%.2f"):format(slider:GetValue()))
+        box:SetText((valueFormat):format(slider:GetValue()))
         box:ClearFocus()
     end)
     editBox:SetScript("OnEditFocusLost", function(box)
@@ -217,52 +278,8 @@ local function CreateSlider(cursor, label, value, minimum, maximum, step, onValu
     return slider
 end
 
-local function CreateCollapsibleSection(cursor, title, collapsedKey)
-    local addon = AceDetective
-    local collapsed = addon.db.collapsedSections and addon.db.collapsedSections[collapsedKey]
-    local section = CreateFrame("Frame", nil, cursor.parent, "BackdropTemplate")
-    section:SetPoint("TOPLEFT", cursor.parent, "TOPLEFT", cursor.x, cursor.y)
-    section:SetSize(cursor.width, 30)
-    SetBackdrop(section, 0.08, 0.09, 0.11, 0.94)
-
-    local button = CreateFrame("Button", nil, section)
-    button:SetPoint("TOPLEFT", section, "TOPLEFT", 8, -4)
-    button:SetPoint("RIGHT", section, "RIGHT", -8, 0)
-    button:SetHeight(22)
-    button:SetNormalFontObject("GameFontNormalSmall")
-    button:SetHighlightFontObject("GameFontHighlightSmall")
-    button:SetText((collapsed and "+ " or "- ") .. title)
-
-    local body = CreateFrame("Frame", nil, cursor.parent)
-    body:SetPoint("TOPLEFT", section, "BOTTOMLEFT", 0, -10)
-    body:SetSize(cursor.width, 1)
-    body:SetShown(not collapsed)
-
-    button:SetScript("OnClick", function()
-        addon.db.collapsedSections[collapsedKey] = not addon.db.collapsedSections[collapsedKey]
-        addon:RefreshSettingsTab()
-    end)
-
-    StepCursor(cursor, collapsed and 40 or 48)
-    return body, not collapsed
-end
-
 local function ResetFrameSettings(addon)
-    addon.db.frame.point = "CENTER"
-    addon.db.frame.relativePoint = "CENTER"
-    addon.db.frame.x = 0
-    addon.db.frame.y = 160
-    addon.db.frame.width = 260
-    addon.db.frame.height = 140
-    addon.db.frame.scale = 1
-    addon.db.frame.parts.highlightBox = 1
-    addon.db.frame.parts.eventName = 1
-    addon.db.frame.parts.eventStats = 1
-    addon.db.frame.parts.eventCategory = 1
-    addon:RestoreFramePosition()
-    addon:RestoreFrameSize()
-    addon:RestoreFrameScale()
-    addon:ApplyFramePartScales()
+    addon:ResetFrameSettings()
     addon:RefreshSettingsTab()
 end
 
@@ -297,6 +314,12 @@ function AceDetective:RegisterSettingsPanel()
 end
 
 function AceDetective:OpenSettingsPanel()
+    -- Blizzard's settings window is protected in combat; opening it then would be blocked.
+    if InCombatLockdown() then
+        self:Print("Settings cannot be opened in combat.")
+        return
+    end
+
     self:CreateSettingsFrame()
 
     if Settings and self.settingsCategoryID then
@@ -374,111 +397,98 @@ end
 function AceDetective:PopulateSettingsTab(tab, key)
     self:ClearSettingsTab(tab)
 
+    local label = key
+    for _, info in ipairs(TABS) do
+        if info.key == key then
+            label = info.label
+        end
+    end
+
     local cursor = NewCursor(tab)
-    local title = CreateText(cursor, key:sub(1, 1):upper() .. key:sub(2), "GameFontNormal")
-    StepCursor(cursor, 4)
+    local title = CreateText(cursor, label, "GameFontNormal")
+    title:SetTextColor(1, 0.82, 0.10)
+    StepCursor(cursor, 6)
 
     if key == "general" then
-        CreateText(cursor, "Core controls for the compact status frame.")
         CreateCheckButton(cursor, "Show status frame", self.db.visible, function(checked)
             self.db.visible = checked
             self:UpdateFrameVisibility()
+        end)
+        CreateCheckButton(cursor, "Treat \"inventory full\" errors as Full while mailing", self.db.mailboxErrorFallback, function(checked)
+            self.db.mailboxErrorFallback = checked
         end)
         CreateCheckButton(cursor, "Debug logging", self.db.debug, function(checked)
             self.db.debug = checked
         end)
     elseif key == "frame" then
-        CreateText(cursor, "Drag while unlocked. Resize from the bottom-right handle.")
-        CreateCheckButton(cursor, "Lock frame position and size", self.db.locked, function(checked)
+        CreateCornerButton(tab, "Reset Frame", function()
+            ResetFrameSettings(self)
+        end)
+        CreateCheckButton(cursor, "Lock position and size", self.db.locked, function(checked)
             self.db.locked = checked
             self:UpdateFrameLock()
         end)
-        CreateButton(cursor, "Reset Frame", function()
-            ResetFrameSettings(self)
+        CreateCheckButton(cursor, "Show title bar", self.db.frame.showHeader ~= false, function(checked)
+            self.db.frame.showHeader = checked
+            self:LayoutStatusFrame()
         end)
 
-        local body, expanded = CreateCollapsibleSection(cursor, "Status Entries", "frame_inventory")
-        if expanded then
-            local bodyCursor = NewCursor(body)
-            bodyCursor.x = 12
-            bodyCursor.y = -2
-            bodyCursor.width = 300
+        local parts = self.db.frame.parts
+        CreateSlider(cursor, "Frame scale", self.db.frame.scale or 1, 0.5, 2, 0.05, function(value)
+            self.db.frame.scale = value
+            self:RestoreFrameScale()
+        end)
+        CreateSlider(cursor, "Colour box size", self:GetBoxSize(), 6, 32, 1, function(value)
+            self.db.frame.boxSize = value
+            self:LayoutStatusFrame()
+        end, "%d")
+        CreateSlider(cursor, "Row height", parts.highlightBox, 0.75, 1.75, 0.05, function(value)
+            parts.highlightBox = value
+            self:ApplyFramePartScales()
+        end)
+        CreateSlider(cursor, "Name text size", parts.eventName, 0.75, 1.75, 0.05, function(value)
+            parts.eventName = value
+            self:ApplyFramePartScales()
+        end)
+        CreateSlider(cursor, "Status text size", parts.eventStats, 0.75, 1.75, 0.05, function(value)
+            parts.eventStats = value
+            self:ApplyFramePartScales()
+        end)
+        CreateSlider(cursor, "Category text size", parts.eventCategory, 0.75, 1.75, 0.05, function(value)
+            parts.eventCategory = value
+            self:ApplyFramePartScales()
+        end)
+    elseif key == "colors" then
+        CreateCornerButton(tab, "Reset Colours", function()
+            self:ResetStatusColors()
+            self:RefreshSettingsTab()
+        end)
 
-            local parts = self.db.frame.parts
-            CreateSlider(bodyCursor, "Highlight box height", parts.highlightBox, 0.75, 1.75, 0.05, function(value)
-                parts.highlightBox = value
-                self:ApplyFramePartScales()
-            end)
-            CreateSlider(bodyCursor, "Event name text size", parts.eventName, 0.75, 1.75, 0.05, function(value)
-                parts.eventName = value
-                self:ApplyFramePartScales()
-            end)
-            CreateSlider(bodyCursor, "Event stats text size", parts.eventStats, 0.75, 1.75, 0.05, function(value)
-                parts.eventStats = value
-                self:ApplyFramePartScales()
-            end)
-            CreateSlider(bodyCursor, "Event category text size", parts.eventCategory, 0.75, 1.75, 0.05, function(value)
-                parts.eventCategory = value
-                self:ApplyFramePartScales()
-            end)
-        end
-    elseif key == "events" then
-        CreateText(cursor, "Event-specific behavior settings.")
+        local function OnMailboxColor() self:ApplyStatus() end
+        local function OnTSMColor() self:ApplyTSMStatus() end
 
-        local body, expanded = CreateCollapsibleSection(cursor, "Status Tracking", "events_inventory")
-        if expanded then
-            local bodyCursor = NewCursor(body)
-            bodyCursor.x = 12
-            bodyCursor.y = -2
-            bodyCursor.width = 300
+        CreateColorGroup(cursor, "Mailbox", {
+            { status = "ready", label = "Space free" },
+            { status = "mailbox_open", label = "Open" },
+            { status = "collecting", label = "Collecting" },
+            { status = "full", label = "Full" },
+        }, self.db.statusColors, OnMailboxColor)
 
-            CreateText(bodyCursor, "Mailbox status updates after mailbox, bag, and inventory-full events. TSM activity is checked every 0.2 seconds while the addon is enabled.")
-            CreateCheckButton(bodyCursor, "Use mailbox error fallback", self.db.mailboxErrorFallback, function(checked)
-                self.db.mailboxErrorFallback = checked
-            end)
+        CreateColorGroup(cursor, "TSM Window", {
+            { status = "inactive", label = "Closed" },
+            { status = "auction_house_open", label = "AH open" },
+            { status = "scan_active", label = "Scanning" },
+            { status = "posting_auctions", label = "Posting" },
+            { status = "scan_partial", label = "Partial scan" },
+        }, self.db.tsmColors, OnTSMColor)
 
-            CreateText(bodyCursor, "Status colours")
+        CreateColorGroup(cursor, "TSM Post", {
+            { status = "post_ready", label = "Ready" },
+            { status = "post_not_ready", label = "Not ready" },
+        }, self.db.tsmColors, OnTSMColor)
 
-            local colors = self.db.statusColors
-            local colorOptions = {
-                { status = "ready", label = "Space available" },
-                { status = "mailbox_open", label = "Mailbox open" },
-                { status = "collecting", label = "Collecting mail" },
-                { status = "full", label = "Inventory full" },
-            }
-
-            for _, option in ipairs(colorOptions) do
-                CreateColorSwatch(bodyCursor, option.label, colors[option.status], function()
-                    self:ApplyStatus()
-                end)
-            end
-
-            CreateText(bodyCursor, "TSM activity colours")
-
-            local tsmColors = self.db.tsmColors
-            local tsmColorOptions = {
-                { status = "scan_active", label = "TSM scan active" },
-                { status = "auction_house_open", label = "Auction House open" },
-                { status = "posting_auctions", label = "Posting auctions" },
-                { status = "inactive", label = "TSM inactive" },
-                { status = "post_ready", label = "Ready to post" },
-                { status = "post_not_ready", label = "Not ready to post" },
-            }
-
-            for _, option in ipairs(tsmColorOptions) do
-                CreateColorSwatch(bodyCursor, option.label, tsmColors[option.status], function()
-                    self:ApplyTSMStatus()
-                end)
-            end
-
-            CreateButton(bodyCursor, "Reset Colours", function()
-                self:ResetStatusColors()
-                self:RefreshSettingsTab()
-            end)
-        end
+        CreateText(cursor, "Click a colour to change it.", "GameFontDisableSmall")
     end
-
-    title:SetTextColor(1, 0.82, 0.10)
 end
 
 function AceDetective:RefreshSettingsTab()
